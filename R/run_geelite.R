@@ -330,6 +330,7 @@ get_task <- function() {
   task$regions <- compare_vectors(config$regions, state$regions)
   task$source <- compare_lists(config$source, state$source)
   task$start <- state$start
+  task$end <- if (!is.null(config$end)) config$end else NULL
   task$scale <- state$scale
   task$resol <- state$resol
   task$limit <- config$limit
@@ -1149,12 +1150,20 @@ get_images <- function(task, mode, cases, dataset, band, regions_new,
       rgee::ee$ImageCollection(dataset)$select(band)
     ) %>%
       dplyr::filter(date >= task$start)
+    if (!is.null(task$end)) {
+      images$build <- images$build %>%
+        dplyr::filter(date <= task$end)
+    }
 
   } else if (cases == 2) {
     # Only update
     images$update <- tidyrgee::as_tidyee(
       rgee::ee$ImageCollection(dataset)$select(band)) %>%
       dplyr::filter(date >= task$start)
+    if (!is.null(task$end)) {
+      images$update <- images$update %>%
+        dplyr::filter(date <= task$end)
+    }
 
     # Check if we already have the max date
     if (!is.null(latest_date) &&
@@ -1170,12 +1179,20 @@ get_images <- function(task, mode, cases, dataset, band, regions_new,
     images$build <- tidyrgee::as_tidyee(
       rgee::ee$ImageCollection(dataset)$select(band)) %>%
       dplyr::filter(date >= task$start)
+    if (!is.null(task$end)) {
+      images$build <- images$build %>%
+        dplyr::filter(date <= task$end)
+    }
 
     if (!is.null(latest_date) &&
         latest_date < max(as.Date(images$build$vrt$date))) {
       images$update <- tidyrgee::as_tidyee(
         rgee::ee$ImageCollection(dataset)$select(band)) %>%
         dplyr::filter(date > latest_date)
+      if (!is.null(task$end)) {
+        images$update <- images$update %>%
+          dplyr::filter(date <= task$end)
+      }
     } else {
       skip_update <- TRUE
     }

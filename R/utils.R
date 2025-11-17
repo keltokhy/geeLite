@@ -134,6 +134,23 @@ validate_params <- function(params) {
                     "' is not a valid date."))
       })
 
+    } else if (name == "end") {
+
+      if (!is.null(value)) {
+        tryCatch({
+          end_date <- as.Date(value)
+          if (!is.null(params[["start"]])) {
+            start_date <- as.Date(params[["start"]])
+            if (end_date < start_date) {
+              stop("Invalid 'end' parameter.\n'end' must not be earlier than 'start'.")
+            }
+          }
+        }, error = function(err) {
+          stop(paste0("Invalid 'end' parameter.\n'", value,
+                      "' is not a valid date."))
+        })
+      }
+
     } else if (name == "verbose") {
 
       if (!is.logical(value)) {

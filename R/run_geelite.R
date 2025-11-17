@@ -23,6 +23,13 @@
 #'   Drive). Defaults to \code{"local"}.
 #' @param verbose [optional] (logical) Display computation status and messages
 #'   (default: \code{TRUE}).
+#' @param drive_concurrency [optional] (integer) Maximum number of Drive
+#'   export tasks to manage at once. Currently accepted for API compatibility;
+#'   concurrency > 1 is reserved for future use (default: \code{1L}).
+#' @param drive_poll_interval [optional] (integer) Poll interval in seconds
+#'   when monitoring Drive export tasks (default: \code{10L}).
+#' @param drive_max_retries [optional] (integer) Maximum number of retries per
+#'   Drive export task (default: \code{5L}).
 #' @return Invisibly returns NULL, called for side effects.
 #' @export
 #' @examples
@@ -38,7 +45,10 @@ run_geelite <- function(path,
                         user = NULL,
                         rebuild = FALSE,
                         mode = "local",
-                        verbose = TRUE) {
+                        verbose = TRUE,
+                        drive_concurrency = 1L,
+                        drive_poll_interval = 10L,
+                        drive_max_retries = 5L) {
 
   # Convert to absolute path and check existence
   path <- normalizePath(path, mustWork = FALSE)
@@ -100,7 +110,10 @@ run_geelite <- function(path,
     task = task,
     grid = grid,
     mode = mode,
-    verbose = verbose
+    verbose = verbose,
+    drive_concurrency = drive_concurrency,
+    drive_poll_interval = drive_poll_interval,
+    drive_max_retries = drive_max_retries
   )
 
   # Possibly init CLI
@@ -615,7 +628,13 @@ write_grid <- function(grid) {
 #' @importFrom data.table rbindlist
 #' @importFrom progress progress_bar
 #'
-compile_db <- function(task, grid, mode, verbose) {
+compile_db <- function(task,
+                       grid,
+                       mode,
+                       verbose,
+                       drive_concurrency = 1L,
+                       drive_poll_interval = 10L,
+                       drive_max_retries = 5L) {
 
   # To avoid 'no visible binding for global variable' messages (CRAN test)
   .data <- id <- 0
@@ -851,7 +870,10 @@ compile_db <- function(task, grid, mode, verbose) {
               scale = scale,
               user = task$user,
               pb = pb,
-              pb_step = pb_step/length(all_chunks_b1)
+              pb_step = pb_step/length(all_chunks_b1),
+              drive_concurrency = drive_concurrency,
+              drive_poll_interval = drive_poll_interval,
+              drive_max_retries = drive_max_retries
             )
             grid_stats$build <- update_grid_stats(grid_stats$build,
                                                   drive_df)
@@ -870,7 +892,10 @@ compile_db <- function(task, grid, mode, verbose) {
               scale = scale,
               user = task$user,
               pb = pb,
-              pb_step = pb_step/length(all_chunks_b1)
+              pb_step = pb_step/length(all_chunks_b1),
+              drive_concurrency = drive_concurrency,
+              drive_poll_interval = drive_poll_interval,
+              drive_max_retries = drive_max_retries
             )
             grid_stats$update <- update_grid_stats(grid_stats$update,
                                                    drive_df)
@@ -889,7 +914,10 @@ compile_db <- function(task, grid, mode, verbose) {
                 scale = scale,
                 user = task$user,
                 pb = pb,
-                pb_step = pb_step/(length(all_chunks_b1)+length(all_chunks_b2))
+                pb_step = pb_step/(length(all_chunks_b1)+length(all_chunks_b2)),
+                drive_concurrency = drive_concurrency,
+                drive_poll_interval = drive_poll_interval,
+                drive_max_retries = drive_max_retries
               )
               grid_stats$update <- update_grid_stats(grid_stats$update,
                                                      drive_df_up)
@@ -905,7 +933,10 @@ compile_db <- function(task, grid, mode, verbose) {
                 scale = scale,
                 user = task$user,
                 pb = pb,
-                pb_step = pb_step/(length(all_chunks_b1)+length(all_chunks_b2))
+                pb_step = pb_step/(length(all_chunks_b1)+length(all_chunks_b2)),
+                drive_concurrency = drive_concurrency,
+                drive_poll_interval = drive_poll_interval,
+                drive_max_retries = drive_max_retries
               )
               grid_stats$build <- update_grid_stats(grid_stats$build,
                                                     drive_df_bd)
@@ -1294,6 +1325,12 @@ get_batch <- function(grid, batch_size = NULL, batch_num = NULL) {
 #'   progress.
 #' @param pb_step [mandatory] (numeric) The step size for updating the
 #'   progress bar.
+#' @param drive_concurrency [optional] (integer) Maximum number of Drive
+#'   tasks to manage at once. Currently reserved for future use.
+#' @param drive_poll_interval [optional] (integer) Poll interval in seconds
+#'   when monitoring Drive export tasks.
+#' @param drive_max_retries [optional] (integer) Maximum number of retries per
+#'   Drive export task.
 #' @return (data.frame) A merged data frame containing extracted statistics
 #'   from all Drive exports.
 #' @keywords internal
@@ -1308,30 +1345,182 @@ extract_drive_stats <- function(sf_chunks,
                                 folder = ".geelite_tmp_drive",
                                 user = NULL,
                                 pb,
-                                pb_step) {
+                                pb_step,
+                                drive_concurrency = 1L,
+                                drive_poll_interval = 10L,
+                                drive_max_retries = 5L) {
 
-  # For each group, do one Drive export
-  results <- list()
-  for (i in seq_along(sf_chunks)) {
-    desc <- sprintf("geelite_drive_batch_%s_%02d", band, i)
-    df_batch <- batch_drive_export(
-      sf_list = sf_chunks[[i]],
-      imgs = imgs,
-      stat_fun = stat_fun,
-      band = band,
-      stat = stat,
-      scale = scale,
-      folder = folder,
-      user = user,
-      description = desc
-    )
-    results[[i]] <- df_batch
-    if (!is.null(pb)) pb$tick(pb_step)
+  # To avoid 'no visible binding for global variable' messages (CRAN test)
+  'system:index' <- value <- 0
+
+  n_chunks <- length(sf_chunks)
+  if (n_chunks == 0) {
+    return(as.data.frame(NULL))
   }
 
-  # Merge all
+  drive_concurrency <- max(1L, as.integer(drive_concurrency))
+
+  # Helper to start a single Drive export task for chunk i
+  start_task <- function(i) {
+    sf_list <- sf_chunks[[i]]
+    big_sf <- sf::st_as_sf(sf_list, crs = 4326)
+    suppressPackageStartupMessages({
+      big_ee <- rgee::sf_as_ee(big_sf)
+    })
+
+    options(googledrive_quiet = TRUE)
+
+    # Match the original geeLite export filename pattern so
+    # clean_drive_folders_by_name() recognizes these as safe
+    clean_filename <- gsub(
+      "[^a-zA-Z0-9]", "_",
+      paste0("export_", Sys.time())
+    )
+
+    task <- rgee::ee_table_to_drive(
+      collection = imgs$map(rgee::ee_utils_pyfunc(function(img) {
+        img$reduceRegions(
+          collection = big_ee,
+          reducer = stat_fun,
+          scale = scale
+        )
+      }))$flatten(),
+      description = sprintf("geelite_drive_batch_%s_%02d", band, i),
+      folder = folder,
+      fileNamePrefix = clean_filename,
+      fileFormat = "CSV"
+    )
+
+    task$start()
+
+    list(
+      idx = i,
+      task = task,
+      tmp_file = tempfile(fileext = ".csv")
+    )
+  }
+
+  pending <- seq_len(n_chunks)
+  running <- list()
+  attempts <- integer(n_chunks)
+  results <- vector("list", n_chunks)
+
+  while (length(pending) > 0 || length(running) > 0) {
+
+    # Start new tasks up to concurrency limit
+    while (length(pending) > 0 &&
+           length(running) < drive_concurrency) {
+      i <- pending[1]
+      pending <- pending[-1]
+      running[[length(running) + 1L]] <- start_task(i)
+    }
+
+    if (length(running) == 0) {
+      next
+    }
+
+    # Poll running tasks
+    to_remove <- integer(0)
+    for (ri in seq_along(running)) {
+      entry <- running[[ri]]
+      idx <- entry$idx
+
+      status <- tryCatch(
+        rgee::ee$batch$Task$status(entry$task),
+        error = function(e) e
+      )
+
+      if (inherits(status, "error")) {
+        attempts[idx] <- attempts[idx] + 1L
+        if (attempts[idx] > drive_max_retries) {
+          stop(
+            sprintf(
+              paste(
+                "Drive export failed for band '%s', stat '%s', chunk %s ",
+                "after %d attempts (status error)."
+              ),
+              band, stat, idx, drive_max_retries
+            )
+          )
+        } else {
+          pending <- c(pending, idx)
+          to_remove <- c(to_remove, ri)
+        }
+
+      } else if (status$state %in% c("COMPLETED")) {
+
+        suppressMessages(
+          rgee::ee_drive_to_local(task = entry$task, dsn = entry$tmp_file)
+        )
+        result <- data.table::fread(entry$tmp_file)
+        unlink(entry$tmp_file)
+
+        if (nrow(result) > 0) {
+          value_col <- colnames(result)[ncol(result) - 1]
+          df <- result %>%
+            dplyr::mutate(date = sub("_\\d+$", "", `system:index`)) %>%
+            dplyr::select("id", dplyr::all_of(value_col), "date") %>%
+            dplyr::rename(value = dplyr::all_of(value_col))
+
+          df_wide <- tidyr::pivot_wider(
+            df,
+            names_from = date,
+            values_from = value
+          ) %>%
+            dplyr::mutate(band = band, zonal_stat = stat) %>%
+            dplyr::relocate("id", "band", "zonal_stat")
+        } else {
+          df_wide <- data.frame()
+        }
+
+        results[[idx]] <- df_wide
+        if (!is.null(pb)) {
+          pb$tick(pb_step)
+        }
+        to_remove <- c(to_remove, ri)
+
+      } else if (status$state %in% c("FAILED", "CANCELED")) {
+
+        attempts[idx] <- attempts[idx] + 1L
+        if (attempts[idx] > drive_max_retries) {
+          stop(
+            sprintf(
+              paste(
+                "Drive export failed for band '%s', stat '%s', chunk %s ",
+                "after %d attempts (FAILED/CANCELED)."
+              ),
+              band, stat, idx, drive_max_retries
+            )
+          )
+        } else {
+          pending <- c(pending, idx)
+          to_remove <- c(to_remove, ri)
+        }
+      }
+    }
+
+    if (length(to_remove) > 0) {
+      running <- running[-to_remove]
+    }
+
+    if (length(running) > 0) {
+      Sys.sleep(drive_poll_interval)
+    }
+  }
+
+  if (all(vapply(results, is.null, logical(1)))) {
+    return(as.data.frame(NULL))
+  }
+
   final_df <- data.table::rbindlist(results, fill = TRUE)
-  return(as.data.frame(final_df))
+
+  clean_drive_folders_by_name(
+    folder_name = folder,
+    delete_folders = TRUE,
+    verbose = FALSE
+  )
+
+  as.data.frame(final_df)
 }
 
 # ------------------------------------------------------------------------------
@@ -1361,6 +1550,10 @@ extract_drive_stats <- function(sf_chunks,
 #'   export task. Default is \code{"geelite_export"}.
 #' @param verbose [optional] (logical) If \code{TRUE}, progress messages will
 #'   be printed. Defaults to \code{FALSE}.
+#' @param poll_interval [optional] (integer) Poll interval in seconds when
+#'   monitoring Drive export tasks (default: \code{10L}).
+#' @param max_retries [optional] (integer) Maximum number of retries per Drive
+#'   export task (default: \code{5L}).
 #' @return (data.frame) A data frame containing extracted statistics with
 #'   columns \code{id}, \code{band}, \code{zonal_stat}, and date-based values.
 #' @keywords internal
@@ -1378,7 +1571,9 @@ batch_drive_export <- function(sf_list,
                                folder = ".geelite_tmp_drive",
                                user = NULL,
                                description = "geelite_export",
-                               verbose = FALSE) {
+                               verbose = FALSE,
+                               poll_interval = 10L,
+                               max_retries = 5L) {
 
   # To avoid 'no visible binding for global variable' messages (CRAN test)
   'system:index' <- value <- 0
@@ -1419,8 +1614,6 @@ batch_drive_export <- function(sf_list,
   }
 
   task <- export_task_func()
-
-  max_retries <- 5
   attempt <- 1
   success <- FALSE
 
@@ -1440,7 +1633,7 @@ batch_drive_export <- function(sf_list,
 
       } else {
         log_message("Task still running...")
-        Sys.sleep(10)
+        Sys.sleep(poll_interval)
       }
 
     }, error = function(e) {

@@ -35,6 +35,9 @@
 #'   resolution of 1000 is used.
 #' @param start [optional] (date) First date of the data collection
 #'   (default: \code{"2020-01-01"}).
+#' @param end [optional] (date) Last date of the data collection. If
+#'   \code{NULL} (the default), all available dates from \code{start}
+#'   onward are included.
 #' @param limit [optional] (integer) In \code{"local"} mode, `limit / dates`
 #'   sets batch size; in \code{"drive"} mode, `limit` is the max features per
 #'   export (default: \code{10000}).
@@ -55,15 +58,16 @@
 #' @importFrom cli cli_alert_info
 #' @importFrom jsonlite write_json
 #'
-set_config <- function(path, regions, source, start = "2020-01-01", resol,
-                       scale = NULL, limit = 10000, verbose = TRUE) {
+set_config <- function(path, regions, source, start = "2020-01-01",
+                       end = NULL, resol, scale = NULL, limit = 10000,
+                       verbose = TRUE) {
 
   # Convert to absolute path and check existence
   path <- normalizePath(path, mustWork = FALSE)
 
   # Validate all parameters except 'path'
   params <- list(regions = regions, source = source, start = start,
-                 resol = resol, scale = scale, limit = limit,
+                 end = end, resol = resol, scale = scale, limit = limit,
                  verbose = verbose)
   validate_params(params)
 
